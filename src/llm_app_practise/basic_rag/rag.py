@@ -11,11 +11,10 @@ advanced RAG implementation that lives beside this package:
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
-DEFAULT_BASE_URL = "https://api.orcarouter.ai/v1"
-DEFAULT_MODEL = "z-ai/glm-5.3-flash-free"
+from ..client import DEFAULT_BASE_URL, DEFAULT_MODEL, OrcaRouterClient
+
 DEFAULT_COURSE = "llm-zoomcamp"
 DEFAULT_NUM_RESULTS = 5
 
@@ -42,20 +41,13 @@ Context:
 def create_client(
     base_url: str = DEFAULT_BASE_URL,
     api_key: str | None = None,
-) -> Any:
+) -> OrcaRouterClient:
     """Create the OpenAI-compatible client used by :class:`RAGBase`.
 
-    Loads ``.env`` so ``ORCAROUTER_API_KEY`` can be picked up from the
-    environment when no key is passed explicitly.
+    Thin wrapper around :class:`~llm_app_practise.client.OrcaRouterClient`,
+    which reads ``ORCAROUTER_API_KEY`` and loads ``.env`` for you.
     """
-    from dotenv import load_dotenv
-    from openai import OpenAI
-
-    load_dotenv()
-    return OpenAI(
-        base_url=base_url,
-        api_key=api_key or os.environ["ORCAROUTER_API_KEY"],
-    )
+    return OrcaRouterClient(base_url=base_url, api_key=api_key)
 
 
 class RAGBase:
