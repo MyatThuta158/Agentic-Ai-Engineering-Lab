@@ -13,7 +13,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..client import DEFAULT_BASE_URL, DEFAULT_MODEL, OrcaRouterClient
+from ..client import (
+    DEFAULT_BASE_URL,
+    DEFAULT_MODEL,
+    OPENROUTER_BASE_URL,
+    OPENROUTER_DEFAULT_MODEL,
+    OpenRouterClient,
+    OrcaRouterClient,
+)
 
 DEFAULT_COURSE = "llm-zoomcamp"
 DEFAULT_NUM_RESULTS = 5
@@ -50,6 +57,23 @@ def create_client(
     return OrcaRouterClient(base_url=base_url, api_key=api_key)
 
 
+def create_client_openrouter(
+    base_url: str = OPENROUTER_BASE_URL,
+    api_key: str | None = None,
+    model: str | None = OPENROUTER_DEFAULT_MODEL,
+) -> OpenRouterClient:
+    """Create the OpenAI-compatible client used by :class:`RAGBase`.
+
+    Thin wrapper around :class:`~llm_app_practise.client.OpenRouterClient`,
+    which reads ``OPENROUTER_API_KEY`` and loads ``.env`` for you.
+    """
+    return OpenRouterClient(base_url=base_url, api_key=api_key, model=model)
+
+
+# Backwards-compatible alias for the original (PEP 8 non-compliant) name.
+create_client_OpenRouter = create_client_openrouter
+
+
 class RAGBase:
     """A basic retrieve-then-generate assistant over an FAQ index."""
 
@@ -60,14 +84,21 @@ class RAGBase:
         instructions: str = INSTRUCTIONS,
         prompt_template: str = USER_PROMPT_TEMPLATE,
         course: str = DEFAULT_COURSE,
-        model: str = DEFAULT_MODEL,
+        model: str | None = None,
     ) -> None:
         self.index = index
         self.llm_client = llm_client
         self.instructions = instructions
         self.course = course
         self.prompt_template = prompt_template
-        self.model = model
+        # By default use the model the client was built with, so an
+        # OpenRouterClient never gets sent an OrcaRouter model ID (and vice
+        # versa). Fall back to DEFAULT_MODEL for plain OpenAI clients.
+        self.model = (
+            model
+            or getattr(llm_client, "default_model", None)
+            or DEFAULT_MODEL
+        )
 
     def search(self, query: str, num_results: int = DEFAULT_NUM_RESULTS) -> list[dict[str, Any]]:
         """Return the ``num_results`` FAQ entries that best match ``query``."""
@@ -119,3 +150,4 @@ class RAGBase:
         prompt = self.build_prompt(query, search_results)
         answer = self.llm(prompt)
         return answer
+
