@@ -40,13 +40,38 @@ Then:
 ```python
 from llm_app_practise import OpenRouterClient
 
-client = OpenRouterClient()   # defaults to nvidia/nemotron-3-ultra-550b-a55b:free
+client = OpenRouterClient()   # defaults to z-ai/glm-5.3:free
 ```
 
 OpenRouter model IDs are namespaced
-(`nvidia/nemotron-3-ultra-550b-a55b:free`); OrcaRouter accepts short names
+(`nvidia/nemotron-3.5-lightning:free`); OrcaRouter accepts short names
 (`gpt-5.4-mini`). The `:free` suffix selects the free variant. OpenRouter
 also offers the same Responses API, so the call style does not change.
+
+### Handling 503 / 429 "Provider returned error"
+
+Free OpenRouter (and OrcaRouter) endpoints share an upstream pool, so a call
+can fail with `InternalServerError: Error code: 503 - Provider returned error`
+(e.g. `no JetStream ack within 5000 ms`) or `429` even when the model exists.
+`ask()` and `create_response()` retry transient errors on the same model
+after the provider's `Retry-After` delay, then try the next entry of
+`fallback_models`, so a single congested model no longer fails the cell:
+
+```python
+client = OpenRouterClient()                     # z-ai/glm-5.3:free
+client.ask(messages)                            # retries, then falls back
+
+# or pick your own order, disable fallbacks, etc.
+client = OpenRouterClient(
+    model="nvidia/nemotron-3-ultra-550b-a55b:free",
+    fallback_models=["z-ai/glm-5.3:free", "nvidia/nemotron-3.5-lightning:free"],
+    max_attempts=3,
+)
+```
+
+`response.model` shows which model finally answered. Bigger
+`max_retries` on the constructor, or `openai_client.with_options(max_retries=...)`
+for raw `client.responses.create(...)` calls, also helps.
 
 ### Responses API style (both clients)
 
@@ -56,7 +81,7 @@ messages = [
 ]
 
 response = client.responses.create(
-    model="nvidia/nemotron-3-ultra-550b-a55b:free",
+    model="nvidia/nemotron-3.5-lightning:free",
     input=messages,
 )
 response.output_text

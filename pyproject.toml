@@ -11,10 +11,12 @@ dependencies = [
     "jupyter>=1.1.1",
     "minsearch>=0.2.0",
     "openai>=3.57.0",
+    "pandas>=3.1.1",
     "python-dotenv>=1.2.4",
     "requests>=2.34.2",
     "sentence-transformers>=6.3.0",
     "sqlitesearch>=0.3.0",
+    "tqdm>=4.70.1",
 ]
 
 [project.scripts]

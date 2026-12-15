@@ -5,7 +5,7 @@
 
     from llm_app_practise import OpenRouterClient
 
-    client = OpenRouterClient(model="nvidia/nemotron-3-ultra-550b-a55b:free")
+    client = OpenRouterClient()   # default model: nvidia/nemotron-3.5-super-vl:free
 """
 
 from .client import (

@@ -1,3 +1,4 @@
+import sys
 import time
 
 from tqdm.auto import tqdm
@@ -10,6 +11,11 @@ except ImportError:
     # Fallback for standalone use (e.g. notebook in this folder): the course
     # file sits next to this module.
     from rag_helper import RAGBase
+
+try:
+    from ..client import is_retryable
+except ImportError:  # standalone notebook use
+    from llm_app_practise.client import is_retryable
 
 
 def calc_price(usage):
@@ -40,7 +46,7 @@ def calc_total_price(usages):
 def resolve_model(client, model=None):
     """Pick the model to use, preferring an explicit one.
 
-    * ``model`` when given (e.g. ``"nvidia/nemotron-3-ultra-550b-a55b:free"``)
+    * ``model`` when given (e.g. ``"nvidia/nemotron-3.5-lightning:free"``)
     * else the client's own ``default_model`` (``OpenRouterClient`` ->
       ``OPENROUTER_DEFAULT_MODEL``, ``OrcaRouterClient`` -> ``DEFAULT_MODEL``)
     * else the project-wide fallback from :mod:`llm_app_practise.client`
@@ -62,18 +68,42 @@ def resolve_model(client, model=None):
 
 
 def llm_structured(client, instructions, user_prompt, output_type, model=None):
+    """Call the client and return ``(parsed_output, usage)``.
+
+    Clients from this package (``LLMClient`` subclasses) go through
+    ``client.parse_response``, which retries upstream hiccups and falls back
+    to other models. A plain ``openai.OpenAI`` client has no fallbacks, so it
+    gets a small retry loop here.
+    """
     messages = [
         {"role": "developer", "content": instructions},
         {"role": "user", "content": user_prompt}
     ]
+    resolved = resolve_model(client, model)
 
-    response = client.responses.parse(
-        model=resolve_model(client, model),
-        input=messages,
-        text_format=output_type
-    )
+    if hasattr(client, "parse_response"):
+        response = client.parse_response(
+            messages,
+            output_type,
+            model=resolved,
+        )
+        return response.output_parsed, response.usage
 
-    return response.output_parsed, response.usage
+    max_retries = 3
+
+    for attempt in range(max_retries):
+        try:
+            response = client.responses.parse(
+                model=resolved,
+                input=messages,
+                text_format=output_type
+            )
+            return response.output_parsed, response.usage
+        except Exception as exc:
+            if not is_retryable(exc) or attempt == max_retries - 1:
+                raise
+
+            time.sleep(2 ** attempt)
 
 
 def llm_structured_retry(
@@ -84,6 +114,11 @@ def llm_structured_retry(
     model=None,
     max_retries=3,
 ):
+    """:func:`llm_structured` with extra retries for transient errors.
+
+    Only upstream hiccups (5xx, 429, dropped connections) are retried; a bad
+    key, a bad request or an invalid model surfaces immediately.
+    """
     for attempt in range(max_retries):
         try:
             return llm_structured(
@@ -93,8 +128,8 @@ def llm_structured_retry(
                 output_type,
                 model=model,
             )
-        except Exception:
-            if attempt == max_retries - 1:
+        except Exception as exc:
+            if not is_retryable(exc) or attempt == max_retries - 1:
                 raise
             time.sleep(2 ** attempt)
 
@@ -127,9 +162,9 @@ class RAGWithUsage(RAGBase):
             {"role": "user", "content": prompt}
         ]
 
-        response = self.llm_client.responses.create(
+        response = self.llm_client.create_response(
+            input_messages,
             model=self.model,
-            input=input_messages
         )
 
         self.last_usage = response.usage

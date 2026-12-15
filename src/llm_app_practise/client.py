@@ -16,7 +16,7 @@ environment variable and load the project ``.env`` when needed::
     from llm_app_practise import OpenRouterClient, OrcaRouterClient
 
     orca = OrcaRouterClient()
-    openrouter = OpenRouterClient(model="nvidia/nemotron-3-ultra-550b-a55b:free")
+    openrouter = OpenRouterClient()   # default model: nvidia/nemotron-3.5-super-vl:free
 
     messages = [{"role": "user", "content": "Hello"}]
 
@@ -25,6 +25,12 @@ environment variable and load the project ``.env`` when needed::
 
 Both subclass :class:`openai.OpenAI`, so ``responses.create`` and
 ``chat.completions.create`` work exactly as before.
+
+``ask``, ``create_response`` and ``parse_response`` (structured output) also
+survive a flaky provider: transient errors (503, 429, dropped connections) are
+retried after the ``Retry-After`` delay, then the next entry of
+``fallback_models`` is tried. ``responses.create`` and ``responses.parse``
+called directly keep the plain SDK behaviour.
 
 Tool use goes through the same ``ask`` call — pass the tool definitions
 to ``tools`` and they are added to the request::
@@ -38,19 +44,34 @@ to ``tools`` and they are added to the request::
 from __future__ import annotations
 
 import os
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, OpenAI, RateLimitError
 
-DEFAULT_BASE_URL = "https://api.orcarouter.ai/v1"
-DEFAULT_MODEL = "z-ai/glm-5.3-flash-free"
-API_KEY_ENV = "ORCAROUTER_API_KEY"
+DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+API_KEY_ENV = "OPENROUTER_API_KEY"
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-OPENROUTER_DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+# Free models only, so nothing is ever billed. Each ":free" model runs on
+# one or two volunteer providers with no failover, so a 503 "Provider
+# returned error" still happens now and then; the fallbacks cover it.
+# Checked on 2026-12-15: all three are up and support structured output
+# (``parse_response``). z-ai/glm-5.3:free is last: it was up ~40% that day.
+# For fewer failures, use the paid "z-ai/glm-5.3" (pass model=...).
+OPENROUTER_DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+OPENROUTER_FALLBACK_MODELS: tuple[str, ...] = (
+    "meta/muse-ember-1.1:free",
+    "z-ai/glm-5.3:free",
+)
 OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY"
+
+# Transient upstream failures worth retrying or handing to the next model.
+RETRYABLE_STATUS = frozenset({408, 409, 429, 500, 502, 503, 504, 529})
 
 
 def find_env_file(start: Path | None = None) -> Path | None:
@@ -82,22 +103,59 @@ def load_env_file() -> Path | None:
     return env_file
 
 
+def is_retryable(exc: Exception) -> bool:
+    """True for upstream hiccups (5xx, rate limits, dropped connections)."""
+    if isinstance(exc, RateLimitError):
+        return True
+
+    if isinstance(exc, APIStatusError):
+        return exc.status_code in RETRYABLE_STATUS
+
+    return isinstance(exc, APIConnectionError)
+
+
+def retry_after(exc: Exception, default: float = 1.0) -> float:
+    """Seconds the provider asked us to wait, from ``Retry-After`` if sent."""
+    response = getattr(exc, "response", None)
+
+    if response is not None:
+        try:
+            return max(float(response.headers.get("retry-after", default)), 0.1)
+        except (TypeError, ValueError):
+            pass
+
+    return default
+
+
 class LLMClient(OpenAI):
     """OpenAI-compatible client with a provider preset and .env key loading.
 
     Subclass it to point at another OpenAI-compatible provider, or pass
     ``base_url`` and ``api_key`` explicitly.
+
+    :meth:`ask`, :meth:`create_response` and :meth:`parse_response` retry
+    transient upstream errors
+    (503, 429, dropped connections) on the same model, then move on to
+    ``model_default`` and ``fallback_models``. The reply does not say which
+    model answered; read ``response.model``. Pass ``fallback_models=[]`` to
+    turn the fallbacks off.
     """
 
     base_url_default: str = DEFAULT_BASE_URL
     api_key_env: str = API_KEY_ENV
     model_default: str | None = DEFAULT_MODEL
+    fallback_models: tuple[str, ...] = ()
+    max_attempts: int = 3
+    retry_backoff: float = 1.5
 
     def __init__(
         self,
         api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
+        fallback_models: tuple[str, ...] | list[str] | None = None,
+        max_attempts: int | None = None,
+        retry_backoff: float | None = None,
         **kwargs: Any,
     ) -> None:
         key = api_key or self._api_key_from_env()
@@ -117,6 +175,34 @@ class LLMClient(OpenAI):
 
         # Used by :meth:`ask`; ``responses.create`` still takes its own model.
         self.default_model = model or self.model_default
+
+        if fallback_models is not None:
+            self.fallback_models = tuple(fallback_models)
+
+        if max_attempts is not None:
+            self.max_attempts = max(1, max_attempts)
+
+        if retry_backoff is not None:
+            self.retry_backoff = retry_backoff
+
+    def _model_chain(self, model: str, tools: Any) -> list[str]:
+        """Models to try, in order, starting with the requested one."""
+        chain = [model]
+
+        for candidate in (self.model_default, *self.fallback_models):
+            if not candidate or candidate in chain:
+                continue
+
+            # Built-in tools (web_search, ...) are server-side and only run
+            # with the model the caller picked, so do not swap under them.
+            if tools and any(
+                (t.get("type") or "function") != "function" for t in tools
+            ):
+                break
+
+            chain.append(candidate)
+
+        return chain
 
     def _api_key_from_env(self) -> str | None:
         if key := os.environ.get(self.api_key_env, "").strip():
@@ -158,16 +244,8 @@ class LLMClient(OpenAI):
         API's ``"auto"`` when omitted. Extra keyword arguments are forwarded to
         ``responses.create``.
         """
-        resolved_model = model or self.default_model
-
-        if not resolved_model:
-            raise ValueError(
-                f"No model given for {type(self).__name__}. Pass model=... "
-                "to create_response() or create the client with model=..."
-            )
-
         request: dict[str, Any] = {
-            "model": resolved_model,
+            "model": self._resolve_model(model),
             "input": prompt,
         }
 
@@ -182,7 +260,89 @@ class LLMClient(OpenAI):
 
         request.update(kwargs)
 
-        return self.responses.create(**request)
+        return self._call_with_fallback(self.responses.create, request, tools)
+
+    def parse_response(
+        self,
+        prompt: str | list[dict[str, Any]],
+        text_format: type[Any],
+        model: str | None = None,
+        instructions: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Run ``responses.parse`` (structured output) with retries and fallbacks.
+
+        Same retry/fallback behaviour as :meth:`create_response`; the parsed
+        object is on ``response.output_parsed``::
+
+            response = client.parse_response(messages, Questions)
+            print(response.output_parsed.questions)
+
+        Extra keyword arguments are forwarded to ``responses.parse``.
+        """
+        request: dict[str, Any] = {
+            "model": self._resolve_model(model),
+            "input": prompt,
+            "text_format": text_format,
+        }
+
+        if instructions:
+            request["instructions"] = instructions
+
+        request.update(kwargs)
+
+        return self._call_with_fallback(
+            self.responses.parse, request, kwargs.get("tools")
+        )
+
+    def _resolve_model(self, model: str | None) -> str:
+        resolved_model = model or self.default_model
+
+        if not resolved_model:
+            raise ValueError(
+                f"No model given for {type(self).__name__}. Pass model=... "
+                "to the call or create the client with model=..."
+            )
+
+        return resolved_model
+
+    def _call_with_fallback(
+        self, call: Any, request: dict[str, Any], tools: Any
+    ) -> Any:
+        """Run ``call(**request)``, retrying transient errors, then falling
+        back through :meth:`_model_chain`."""
+        models = self._model_chain(request["model"], tools)
+
+        for index, candidate in enumerate(models):
+            request["model"] = candidate
+
+            for attempt in range(1, self.max_attempts + 1):
+                try:
+                    return call(**request)
+                except Exception as exc:
+                    if not is_retryable(exc):
+                        raise
+
+                    last = index == len(models) - 1
+                    last_try = attempt == self.max_attempts
+
+                    if last and last_try:
+                        raise
+
+                    # Retry the same model (the provider sent Retry-After, so
+                    # it is congestion, not a bad model), then move on.
+                    time.sleep(retry_after(exc, self.retry_backoff * attempt))
+
+                    if last_try and not last:
+                        print(
+                            f"{candidate} is unavailable ({type(exc).__name__}: "
+                            f"{str(exc).splitlines()[0]}); falling back to "
+                            f"{models[index + 1]}",
+                            file=sys.stderr,
+                        )
+                        break
+
+        raise RuntimeError("unreachable")  # pragma: no cover
 
     def ask(
         self,
@@ -229,3 +389,4 @@ class OpenRouterClient(LLMClient):
     base_url_default = OPENROUTER_BASE_URL
     api_key_env = OPENROUTER_API_KEY_ENV
     model_default = OPENROUTER_DEFAULT_MODEL
+    fallback_models = OPENROUTER_FALLBACK_MODELS
